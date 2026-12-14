@@ -251,6 +251,13 @@ private struct ReadyCard: View {
                 .foregroundStyle(.white.opacity(0.5))
                 .multilineTextAlignment(.center)
 
+            if !model.countComplete {
+                Label("Zählung unvollständig – TikTok hat gebremst. Nochmal zählen, bevor du löschst.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(red)
+                    .multilineTextAlignment(.center)
+            }
+
             VStack(spacing: 10) {
                 Button {
                     confirmRun = true

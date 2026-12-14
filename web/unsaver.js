@@ -56,19 +56,23 @@
 
   function profile() {
     var s = scope();
-    if (!s) return null;
-    var detail = s['webapp.user-detail'];
+    var detail = s && s['webapp.user-detail'];
     var user = detail && detail.userInfo && detail.userInfo.user;
-    if (!user) {
-      var ctx = s['webapp.app-context'];
-      user = ctx && ctx.user;
-    }
     if (!user || !user.secUid) return null;
     return {
       uniqueId: user.uniqueId || '',
       secUid: user.secUid,
       avatar: user.avatarThumb || user.avatarMedium || user.avatarLarger || ''
     };
+  }
+
+  function onProfile() {
+    return /^\/@[^\/?#]+/.test(location.pathname || '');
+  }
+
+  function contextUser() {
+    var ctx = appContext();
+    return (ctx && ctx.user) || null;
   }
 
   function csrfToken() {
@@ -122,26 +126,46 @@
   }
 
   async function ensureProfile() {
-    var me = profile();
-    if (me) return me;
-    var link = profileLink();
-    if (!link) {
-      send('error', { stage: 'profile', message: 'Profil-Link nicht gefunden', detail: location.href });
-      return null;
-    }
-    var href = link.getAttribute('href') || '';
-    if (!/^\/@[^\/?#]+/.test(href)) {
-      send('error', { stage: 'profile', message: 'Nicht eingeloggt?', detail: href });
-      return null;
-    }
-    link.click();
-    for (var i = 0; i < 20; i++) {
-      await sleep(500);
-      me = profile();
+    var waited = 0;
+    while (waited < 20000) {
+      var me = profile();
       if (me) return me;
+      var link = profileLink();
+      var href = link ? (link.getAttribute('href') || '') : '';
+      if (link && /^\/@[^\/?#]+/.test(href)) {
+        link.click();
+        for (var i = 0; i < 12 && waited < 20000; i++) {
+          await sleep(500);
+          waited += 500;
+          me = profile();
+          if (me) return me;
+        }
+        break;
+      }
+      await sleep(500);
+      waited += 500;
     }
-    send('error', { stage: 'profile', message: 'Profilseite hat nicht geladen', detail: location.href });
+    var late = profile();
+    if (late) return late;
+    send('error', {
+      stage: 'profile',
+      message: 'Profil nicht gefunden',
+      detail: 'Seite: ' + location.href
+    });
     return null;
+  }
+
+  async function waitForGrid(ms) {
+    var waited = 0;
+    while (waited < ms) {
+      var nodes = document.querySelectorAll(
+        '[data-e2e="favorites-item"], [data-e2e="user-favorites-item-list"] a[href*="/video/"]'
+      );
+      if (nodes && nodes.length) return true;
+      await sleep(400);
+      waited += 400;
+    }
+    return false;
   }
 
   async function openFavorites() {
@@ -156,8 +180,9 @@
         await sleep(300);
         if (tab.getAttribute('aria-selected') === 'true') break;
       }
-      await sleep(1200);
-      send('tab', { ok: true });
+      var grid = await waitForGrid(6000);
+      await sleep(700);
+      send('tab', { ok: true, grid: grid });
       return true;
     } catch (e) {
       send('tab', { ok: false, detail: String(e) });
@@ -167,7 +192,8 @@
 
   function baseListParams(secUid, cursor) {
     var reg = (document.cookie.match(/store-country-code=([A-Za-z]{2})/) || [])[1] || 'US';
-    return new URLSearchParams({
+    var fp = (document.cookie.match(/(?:^|;\s*)s_v_web_id=([^;]+)/) || [])[1] || '';
+    var p = {
       aid: '1988',
       app_language: navigator.language || 'en-US',
       app_name: 'tiktok_web',
@@ -196,7 +222,9 @@
       screen_width: String(window.screen ? window.screen.width : 1920),
       secUid: secUid,
       tz_name: 'Europe/Berlin'
-    });
+    };
+    if (fp) p.verifyFp = decodeURIComponent(fp);
+    return new URLSearchParams(p);
   }
 
   function statusOf(json) {
@@ -206,28 +234,64 @@
     return null;
   }
 
+  // TikTok antwortet bei zu schnellen Anfragen mit HTTP 200 und leerem Body.
+  // Das ist keine leere Liste, sondern eine Drosselung: warten und nochmal.
+  async function httpJson(url, init, tries) {
+    var attempt = 0;
+    var last = { failed: true, status: 0, detail: 'unbekannt' };
+    while (attempt < (tries || 4)) {
+      attempt++;
+      var res = null;
+      try {
+        res = await fetch(url, init);
+      } catch (e) {
+        last = { failed: true, status: 0, detail: 'Netzwerk: ' + String(e) };
+        await sleep(1500 * attempt);
+        continue;
+      }
+      var text = await res.text();
+      if (res.status === 429 || res.status === 401 || res.status === 403) {
+        last = { failed: true, status: res.status, detail: 'HTTP ' + res.status };
+        if (res.status === 429) { await sleep(4000 * attempt); continue; }
+        return last;
+      }
+      var json = null;
+      try { json = JSON.parse(text); } catch (e) {}
+      if (!json) {
+        last = {
+          failed: true,
+          status: res.status,
+          detail: text.length ? ('HTTP ' + res.status + ': ' + text.slice(0, 120)) : ('leere Antwort (HTTP ' + res.status + ')')
+        };
+        await sleep(2500 * attempt);
+        continue;
+      }
+      return { failed: false, status: res.status, json: json };
+    }
+    return last;
+  }
+
   async function list(secUid, cursor) {
     var url = location.origin + '/api/user/collect/item_list/?' + baseListParams(secUid, cursor).toString();
-    var res = await fetch(url, { credentials: 'same-origin', headers: { accept: '*/*' } });
-    var text = await res.text();
-    var json = null;
-    try { json = JSON.parse(text); } catch (e) {}
-    if (!json) {
-      send('error', { stage: 'list', message: 'HTTP ' + res.status, detail: text.slice(0, 300) });
-      return { items: [] };
+    var r = await httpJson(url, { credentials: 'same-origin', headers: { accept: '*/*' } });
+    if (r.failed) {
+      send('warn', { stage: 'list', detail: r.detail });
+      return { items: [], failed: true };
     }
-    var code = statusOf(json);
+    var code = statusOf(r.json);
     if (code && code !== 0) {
-      send('error', {
+      send('warn', {
         stage: 'list',
-        message: 'TikTok lehnt die Liste ab (Status ' + code + ')',
-        detail: (json.status_msg || json.statusMsg || '')
+        detail: 'Status ' + code + ' ' + (r.json.status_msg || r.json.statusMsg || '')
       });
+      return { items: [], failed: true };
     }
     return {
-      items: (json.itemList || json.item_list || json.aweme_list || []).filter(function (it) { return it && (it.id || it.aweme_id); }),
-      cursor: json.cursor,
-      hasMore: json.hasMore || json.has_more
+      items: (r.json.itemList || r.json.item_list || r.json.aweme_list || []).filter(function (it) {
+        return it && (it.id || it.aweme_id);
+      }),
+      cursor: r.json.cursor,
+      hasMore: r.json.hasMore || r.json.has_more
     };
   }
 
@@ -245,35 +309,44 @@
     var headers = { accept: '*/*', 'content-type': 'application/x-www-form-urlencoded' };
     var token = csrfToken();
     if (token) headers['tt-csrf-token'] = token;
-    var res = await fetch(location.origin + '/api/item/collect/?' + q.toString(), {
+    var r = await httpJson(location.origin + '/api/item/collect/?' + q.toString(), {
       method: 'POST',
       credentials: 'same-origin',
       headers: headers,
       body: ''
-    });
-    var text = await res.text();
-    var json = null;
-    try { json = JSON.parse(text); } catch (e) {}
-    if (!json) return { ok: false, detail: 'HTTP ' + res.status + ': ' + text.slice(0, 200) };
-    var code = statusOf(json);
+    }, 2);
+    if (r.failed) return { ok: false, detail: r.detail };
+    var code = statusOf(r.json);
     return code === 0
       ? { ok: true }
-      : { ok: false, detail: 'Status ' + code + ' ' + (json.status_msg || json.statusMsg || '') };
+      : { ok: false, detail: 'Status ' + code + ' ' + (r.json.status_msg || r.json.statusMsg || '') };
   }
 
   async function countAll(secUid) {
-    var total = 0, cursor = '0', seen = {}, pages = 0;
-    while (pages < 60) {
+    var seen = {}, total = 0, cursor = '0', pages = 0, complete = true;
+
+    while (pages < 200) {
       var page = await list(secUid, cursor);
-      if (!page.items.length && pages === 0) break;
+      if (page.failed) {
+        complete = false;
+        break;
+      }
+      if (!page.items.length) break;
       pages++;
-      total += page.items.length;
+      var added = 0;
+      for (var i = 0; i < page.items.length; i++) {
+        var id = itemId(page.items[i]);
+        if (id && !seen[id]) { seen[id] = true; added++; }
+      }
+      total += added;
       send('count', { count: total, page: pages });
-      if (!page.hasMore || !page.cursor || seen[page.cursor]) break;
-      seen[page.cursor] = true;
+      if (!page.hasMore) break;
+      if (!page.cursor || page.cursor === cursor) { complete = false; break; }
       cursor = page.cursor;
+      await sleep(400 + Math.random() * 500);
     }
-    return total;
+    if (pages >= 200) complete = false;
+    return { count: total, complete: complete };
   }
 
   async function prepare() {
@@ -281,9 +354,9 @@
     if (!me) return { ok: false };
     send('account', { uniqueId: me.uniqueId, secUid: me.secUid, avatar: me.avatar });
     await openFavorites();
-    var total = await countAll(me.secUid);
-    send('scanDone', { count: total });
-    return { ok: true, count: total };
+    var counted = await countAll(me.secUid);
+    send('scanDone', { count: counted.count, complete: counted.complete });
+    return { ok: true, count: counted.count, complete: counted.complete };
   }
 
   async function scan() {
@@ -293,9 +366,9 @@
       return { ok: false };
     }
     send('account', { uniqueId: me.uniqueId, secUid: me.secUid, avatar: me.avatar });
-    var total = await countAll(me.secUid);
-    send('scanDone', { count: total });
-    return { ok: true, count: total };
+    var counted = await countAll(me.secUid);
+    send('scanDone', { count: counted.count, complete: counted.complete });
+    return { ok: true, count: counted.count, complete: counted.complete };
   }
 
   async function run(limit) {
@@ -344,8 +417,8 @@
     // TikTok meldet manchmal Erfolg, ohne dass der Save wirklich weg ist.
     // Nachzaehlen ist die einzige ehrliche Antwort.
     var after = await countAll(me.secUid);
-    send('done', { sent: sent, failed: failed, after: after, stopped: stopped });
-    return { ok: true, sent: sent, failed: failed, after: after };
+    send('done', { sent: sent, failed: failed, after: after.count, complete: after.complete, stopped: stopped });
+    return { ok: true, sent: sent, failed: failed, after: after.count };
   }
 
   function debug() {

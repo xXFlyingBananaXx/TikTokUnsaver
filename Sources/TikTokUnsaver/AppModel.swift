@@ -16,6 +16,7 @@ final class AppModel: ObservableObject {
     @Published var username: String = ""
     @Published var avatar: String = ""
     @Published var count: Int = 0
+    @Published var countComplete: Bool = true
     @Published var counting: Bool = false
     @Published var removed: Int = 0
     @Published var sent: Int = 0
@@ -113,7 +114,10 @@ final class AppModel: ObservableObject {
             for _ in 0..<30 {
                 if Task.isCancelled { return }
                 guard let self else { return }
-                if await self.runPrepare() == "ok" { return }
+                if await self.runPrepare() == "ok" {
+                    self.scheduleWatchdog()
+                    return
+                }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
             guard let self else { return }
@@ -130,13 +134,27 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // Wenn die Seite während des Zählens neu lädt, geht die Antwort verloren.
+    // Dann nach 25 Sekunden einmal neu anstoßen.
+    private func scheduleWatchdog() {
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            guard let self else { return }
+            if self.phase == .checking {
+                self.append("Keine Antwort von TikTok – neuer Versuch")
+                self.startPrepare()
+            }
+        }
+    }
+
     // MARK: - Aktionen
 
     func scan() {
         counting = true
         count = 0
+        countComplete = true
         phase = .checking
-        evaluate("tiktokUnsaver.scan()")
+        evaluate("void tiktokUnsaver.scan()")
     }
 
     func startRun() {
@@ -146,11 +164,11 @@ final class AppModel: ObservableObject {
         rejected = 0
         target = runLimit
         phase = .running
-        evaluate("tiktokUnsaver.run(\(runLimit))")
+        evaluate("void tiktokUnsaver.run(\(runLimit))")
     }
 
     func stopRun() {
-        evaluate("tiktokUnsaver.stop()")
+        evaluate("void tiktokUnsaver.stop()")
     }
 
     func dismiss() {
@@ -179,7 +197,7 @@ final class AppModel: ObservableObject {
     }
 
     func debug() {
-        evaluate("tiktokUnsaver.debug()")
+        evaluate("void tiktokUnsaver.debug()")
     }
 
     private func fail(_ title: String, _ detail: String) {
@@ -212,9 +230,14 @@ final class AppModel: ObservableObject {
             if let n = fields["count"] as? Int { count = n }
         case "scanDone":
             if let n = fields["count"] as? Int { count = n }
+            if let ok = fields["complete"] as? Bool { countComplete = ok }
             counting = false
             phase = .ready
-            append("Favoriten: \(count)")
+            append("Favoriten: \(count)\(countComplete ? "" : " (unvollständig)")")
+        case "warn":
+            if let detail = fields["detail"] as? String {
+                append("Hinweis: \(detail)")
+            }
         case "tab":
             if fields["ok"] as? Bool == true {
                 append("Favoriten-Tab geöffnet")
