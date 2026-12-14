@@ -1,0 +1,5 @@
+.build/
+xtool/
+.bsp/
+.DS_Store
+Sources/TikTokUnsaver/TikToken.swift
