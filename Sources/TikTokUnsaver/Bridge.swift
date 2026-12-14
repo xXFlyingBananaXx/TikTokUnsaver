@@ -1,19 +1,26 @@
 import Foundation
 import WebKit
 
-/// Nimmt Nachrichten aus der Seite entgegen (unser Skript schreibt ins Log).
+/// Brücke zwischen WebView und App: Meldungen aus der Seite und
+/// "Seite fertig geladen".
 @MainActor
-final class Bridge: NSObject, WKScriptMessageHandler {
-    var onLine: ((String) -> Void)?
+final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+    var onEvent: ((String) -> Void)?
+    var onFinish: (() -> Void)?
 
     nonisolated func userContentController(
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
-        // WebKit ruft das auf dem Main-Thread auf.
         MainActor.assumeIsolated {
             guard let text = message.body as? String else { return }
-            onLine?(text)
+            onEvent?(text)
+        }
+    }
+
+    nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation?) {
+        MainActor.assumeIsolated {
+            onFinish?()
         }
     }
 }

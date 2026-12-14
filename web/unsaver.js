@@ -1,44 +1,32 @@
-/* TikTok Saves-Raeumer - Prototyp.
- * Laeuft in der Seite www.tiktok.com (Konsole oder WebView der App).
- * Holt die Favoriten und nimmt sie einzeln zurueck. Die Signatur haengt
- * TikToks eigenes Skript an, weil die Aufrufe aus der Seite kommen.
+/* TikTok Saves-Raeumer - Seite.
  *
- * tiktokUnsaver.scan()   - Konto + Anzahl Saves
- * tiktokUnsaver.run(25)  - bis zu 25 Saves entfernen
- * tiktokUnsaver.stop()   - anhalten
- * tiktokUnsaver.debug()  - Diagnose
+ * Laeuft in www.tiktok.com (WebView der App), als angemeldeter Nutzer.
+ * Die Aufrufe gehen aus der Seite heraus, deshalb haengt TikToks eigenes
+ * Skript Signatur und CSRF selbst an.
+ *
+ * Die App ruft:
+ *   prepare()    - Profil oeffnen, Favoriten-Tab waehlen, zaehlen
+ *   scan()       - nur zaehlen
+ *   run(limit)   - bis zu limit Saves zuruecknehmen
+ *   stop()       - nach dem aktuellen Eintrag aufhoeren
+ *   debug()      - Diagnose
+ *
+ * Meldungen an die App: JSON ueber den Handler "event".
  */
 (function () {
   if (globalThis.tiktokUnsaver) return;
 
   var stopped = false;
-  var csrfToken = null;
 
-  // TikTok haengt an eigene /api/-Aufrufe einen CSRF-Header (x-secsdk-csrf-token).
-  // Wir merken ihn uns von den Aufrufen der Seite und schicken ihn mit.
-  (function () {
-    var orig = globalThis.fetch;
-    if (typeof orig !== 'function') return;
-    globalThis.fetch = function (input, init) {
-      try {
-        var src = (init && init.headers) || (input && input.headers) || null;
-        if (src) {
-          var t = new Headers(src).get('x-secsdk-csrf-token');
-          if (t) csrfToken = t;
-        }
-      } catch (e) {}
-      return orig.apply(this, arguments);
-    };
-  })();
-
-  function log() {
-    var line = Array.prototype.map.call(arguments, function (a) {
-      return typeof a === 'string' ? a : JSON.stringify(a);
-    }).join(' ');
-    try { console.log('[unsaver] ' + line); } catch (e) {}
+  function send(type, data) {
+    var payload = { type: type };
+    if (data) for (var k in data) payload[k] = data[k];
     try {
-      if (globalThis.webkit && webkit.messageHandlers && webkit.messageHandlers.log) {
-        webkit.messageHandlers.log.postMessage(line);
+      console.log('[unsaver] ' + type + ' ' + JSON.stringify(data || {}));
+    } catch (e) {}
+    try {
+      if (globalThis.webkit && webkit.messageHandlers && webkit.messageHandlers.event) {
+        webkit.messageHandlers.event.postMessage(JSON.stringify(payload));
       }
     } catch (e) {}
   }
@@ -47,165 +35,342 @@
     return new Promise(function (r) { setTimeout(r, ms); });
   }
 
-  function region() {
-    var m = document.cookie.match(/store-country-code=([A-Za-z]{2})/);
-    return m ? m[1].toUpperCase() : 'US';
+  function rehydration() {
+    try {
+      var el = document.querySelector('script#__UNIVERSAL_DATA_FOR_REHYDRATION__');
+      return el ? JSON.parse(el.textContent) : null;
+    } catch (e) {
+      return null;
+    }
   }
 
-  function params(extra) {
-    var reg = region();
-    var p = {
+  function scope() {
+    var data = rehydration();
+    return (data && data.__DEFAULT_SCOPE__) || null;
+  }
+
+  function appContext() {
+    var s = scope();
+    return (s && s['webapp.app-context']) || null;
+  }
+
+  function profile() {
+    var s = scope();
+    if (!s) return null;
+    var detail = s['webapp.user-detail'];
+    var user = detail && detail.userInfo && detail.userInfo.user;
+    if (!user) {
+      var ctx = s['webapp.app-context'];
+      user = ctx && ctx.user;
+    }
+    if (!user || !user.secUid) return null;
+    return {
+      uniqueId: user.uniqueId || '',
+      secUid: user.secUid,
+      avatar: user.avatarThumb || user.avatarMedium || user.avatarLarger || ''
+    };
+  }
+
+  function csrfToken() {
+    var ctx = appContext();
+    if (ctx && ctx.csrfToken) return ctx.csrfToken;
+    var m = document.cookie.match(/(?:^|;\s*)tt_csrf_token=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
+  function firstMatch(selectors, root) {
+    var base = root || document;
+    for (var i = 0; i < selectors.length; i++) {
+      try {
+        var el = base.querySelector(selectors[i]);
+        if (el) return el;
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  function profileLink() {
+    var el = firstMatch([
+      'a[data-e2e="nav-profile"]',
+      '[data-e2e="nav-profile"] a',
+      'a[data-e2e="profile-icon"]',
+      '[data-e2e="profile-icon"] a'
+    ]);
+    if (el) return el;
+    var links = Array.prototype.slice.call(document.querySelectorAll('a[href^="/@"]'));
+    for (var i = 0; i < links.length; i++) {
+      var href = links[i].getAttribute('href') || '';
+      if (/^\/@[^\/?#]+/.test(href)) return links[i];
+    }
+    return null;
+  }
+
+  function favoritesTab() {
+    var el = firstMatch([
+      '[data-e2e="favorites-tab"]',
+      '[data-e2e="collect-tab"]',
+      '[data-e2e="user-favorites-tab"]',
+      '[data-e2e="user-tab-favorites"]'
+    ]);
+    if (el) return el;
+    var tabs = Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'));
+    for (var i = 0; i < tabs.length; i++) {
+      var label = (tabs[i].getAttribute('aria-label') || tabs[i].textContent || '').toLowerCase();
+      if (/favou?rite|collect|gespeichert/.test(label)) return tabs[i];
+    }
+    return null;
+  }
+
+  async function ensureProfile() {
+    var me = profile();
+    if (me) return me;
+    var link = profileLink();
+    if (!link) {
+      send('error', { stage: 'profile', message: 'Profil-Link nicht gefunden', detail: location.href });
+      return null;
+    }
+    var href = link.getAttribute('href') || '';
+    if (!/^\/@[^\/?#]+/.test(href)) {
+      send('error', { stage: 'profile', message: 'Nicht eingeloggt?', detail: href });
+      return null;
+    }
+    link.click();
+    for (var i = 0; i < 20; i++) {
+      await sleep(500);
+      me = profile();
+      if (me) return me;
+    }
+    send('error', { stage: 'profile', message: 'Profilseite hat nicht geladen', detail: location.href });
+    return null;
+  }
+
+  async function openFavorites() {
+    var tab = favoritesTab();
+    if (!tab) {
+      send('tab', { ok: false, detail: location.href });
+      return false;
+    }
+    try {
+      if (tab.getAttribute('aria-selected') !== 'true') tab.click();
+      for (var i = 0; i < 20; i++) {
+        await sleep(300);
+        if (tab.getAttribute('aria-selected') === 'true') break;
+      }
+      await sleep(1200);
+      send('tab', { ok: true });
+      return true;
+    } catch (e) {
+      send('tab', { ok: false, detail: String(e) });
+      return false;
+    }
+  }
+
+  function baseListParams(secUid, cursor) {
+    var reg = (document.cookie.match(/store-country-code=([A-Za-z]{2})/) || [])[1] || 'US';
+    return new URLSearchParams({
       aid: '1988',
-      app_name: 'tiktok_web',
       app_language: navigator.language || 'en-US',
+      app_name: 'tiktok_web',
       browser_language: navigator.language || 'en-US',
       browser_name: 'Mozilla',
       browser_online: 'true',
       browser_platform: navigator.platform || 'MacIntel',
       channel: 'tiktok_web',
       cookie_enabled: 'true',
+      count: '30',
+      coverFormat: '2',
+      cursor: cursor || '0',
       device_platform: 'web_pc',
       focus_state: 'true',
       from_page: 'user',
       history_len: '3',
       is_fullscreen: 'false',
       is_page_visible: 'true',
+      needPinnedItemIds: 'false',
       os: 'mac',
-      priority_region: reg,
+      post_item_list_request_type: '0',
+      priority_region: reg.toUpperCase(),
       referer: '',
-      region: reg,
+      region: reg.toUpperCase(),
       screen_height: String(window.screen ? window.screen.height : 1080),
       screen_width: String(window.screen ? window.screen.width : 1920),
+      secUid: secUid,
       tz_name: 'Europe/Berlin'
-    };
-    for (var k in extra || {}) p[k] = extra[k];
-    return new URLSearchParams(p).toString();
+    });
   }
 
-  function whoami() {
-    try {
-      var el = document.querySelector('script#__UNIVERSAL_DATA_FOR_REHYDRATION__');
-      var data = JSON.parse(el.textContent);
-      var user = data.__DEFAULT_SCOPE__['webapp.user-detail'].userInfo.user;
-      return { secUid: user.secUid, uniqueId: user.uniqueId };
-    } catch (e) {
-      return null;
-    }
-  }
-
-  function mustBeSelf() {
-    var me = whoami();
-    if (!me) {
-      log('Kein eigenes Konto erkannt. Bitte im WebView dein Profil - Favoriten oeffnen und neu laden.');
-    }
-    return me;
+  function statusOf(json) {
+    if (!json) return null;
+    if (typeof json.status_code === 'number') return json.status_code;
+    if (typeof json.statusCode === 'number') return json.statusCode;
+    return null;
   }
 
   async function list(secUid, cursor) {
-    var url = location.origin + '/api/user/collect/item_list/?' + params({ secUid: secUid, count: '30', cursor: cursor || '0' });
-    var res = await fetch(url, { credentials: 'include' });
+    var url = location.origin + '/api/user/collect/item_list/?' + baseListParams(secUid, cursor).toString();
+    var res = await fetch(url, { credentials: 'same-origin', headers: { accept: '*/*' } });
     var text = await res.text();
     var json = null;
     try { json = JSON.parse(text); } catch (e) {}
     if (!json) {
-      log('Liste: HTTP ' + res.status + ' ' + text.slice(0, 100));
+      send('error', { stage: 'list', message: 'HTTP ' + res.status, detail: text.slice(0, 300) });
       return { items: [] };
     }
-    var code = json.status_code !== undefined ? json.status_code : json.statusCode;
-    if (code && code !== 0) log('Liste abgelehnt: ' + code + ' ' + (json.status_msg || json.statusMsg || ''));
-    return { items: json.itemList || json.item_list || json.aweme_list || [], cursor: json.cursor, hasMore: json.hasMore || json.has_more };
+    var code = statusOf(json);
+    if (code && code !== 0) {
+      send('error', {
+        stage: 'list',
+        message: 'TikTok lehnt die Liste ab (Status ' + code + ')',
+        detail: (json.status_msg || json.statusMsg || '')
+      });
+    }
+    return {
+      items: (json.itemList || json.item_list || json.aweme_list || []).filter(function (it) { return it && (it.id || it.aweme_id); }),
+      cursor: json.cursor,
+      hasMore: json.hasMore || json.has_more
+    };
+  }
+
+  function itemId(item) {
+    return item ? String(item.id || item.aweme_id || item.awemeId || '') : '';
   }
 
   async function unsave(secUid, id) {
-    var url = location.origin + '/api/item/collect/?' + params({ action: '0', itemId: id, secUid: secUid });
-    var headers = { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' };
-    if (csrfToken) headers['x-secsdk-csrf-token'] = csrfToken;
-    var res = await fetch(url, {
+    var q = new URLSearchParams({
+      aid: '1988',
+      action: '2',
+      itemId: id,
+      secUid: secUid
+    });
+    var headers = { accept: '*/*', 'content-type': 'application/x-www-form-urlencoded' };
+    var token = csrfToken();
+    if (token) headers['tt-csrf-token'] = token;
+    var res = await fetch(location.origin + '/api/item/collect/?' + q.toString(), {
       method: 'POST',
-      credentials: 'include',
-      headers: headers
+      credentials: 'same-origin',
+      headers: headers,
+      body: ''
     });
     var text = await res.text();
     var json = null;
     try { json = JSON.parse(text); } catch (e) {}
-    if (!json) return { ok: false, detail: 'HTTP ' + res.status + ' ' + text.slice(0, 80) };
-    var code = json.status_code !== undefined ? json.status_code : json.statusCode;
-    return code === 0 ? { ok: true } : { ok: false, detail: 'status ' + code + ' ' + (json.status_msg || json.statusMsg || '') };
+    if (!json) return { ok: false, detail: 'HTTP ' + res.status + ': ' + text.slice(0, 200) };
+    var code = statusOf(json);
+    return code === 0
+      ? { ok: true }
+      : { ok: false, detail: 'Status ' + code + ' ' + (json.status_msg || json.statusMsg || '') };
   }
 
-  function itemId(item) {
-    return item ? (item.id || item.aweme_id || item.awemeId || null) : null;
+  async function countAll(secUid) {
+    var total = 0, cursor = '0', seen = {}, pages = 0;
+    while (pages < 60) {
+      var page = await list(secUid, cursor);
+      if (!page.items.length && pages === 0) break;
+      pages++;
+      total += page.items.length;
+      send('count', { count: total, page: pages });
+      if (!page.hasMore || !page.cursor || seen[page.cursor]) break;
+      seen[page.cursor] = true;
+      cursor = page.cursor;
+    }
+    return total;
+  }
+
+  async function prepare() {
+    var me = await ensureProfile();
+    if (!me) return { ok: false };
+    send('account', { uniqueId: me.uniqueId, secUid: me.secUid, avatar: me.avatar });
+    await openFavorites();
+    var total = await countAll(me.secUid);
+    send('scanDone', { count: total });
+    return { ok: true, count: total };
   }
 
   async function scan() {
-    var me = mustBeSelf();
-    if (!me) return { ok: false };
-    log('Konto: @' + (me.uniqueId || '?'));
-    var total = 0, cursor = '0', pages = 0;
-    while (pages < 60) {
-      var page = await list(me.secUid, cursor);
-      pages++;
-      total += page.items.length;
-      if (page.items[0] && pages === 1) log('Beispiel: ' + itemId(page.items[0]));
-      if (!page.hasMore || !page.cursor) break;
-      cursor = page.cursor;
+    var me = profile();
+    if (!me) {
+      send('error', { stage: 'scan', message: 'Profilseite nicht erkannt', detail: location.href });
+      return { ok: false };
     }
-    log('Saves gesamt: ' + total);
-    return { ok: true, secUid: me.secUid, count: total };
+    send('account', { uniqueId: me.uniqueId, secUid: me.secUid, avatar: me.avatar });
+    var total = await countAll(me.secUid);
+    send('scanDone', { count: total });
+    return { ok: true, count: total };
   }
 
   async function run(limit) {
     stopped = false;
-    var me = mustBeSelf();
-    if (!me) return { ok: false, removed: 0 };
-    var target = Math.min(Math.max(Number(limit) || 25, 1), 200);
-    var removed = 0, failed = 0, seen = {}, rounds = 0;
-    log('Start: hoechstens ' + target + ' Saves.');
+    var me = profile();
+    if (!me) {
+      send('error', { stage: 'run', message: 'Profilseite nicht erkannt', detail: location.href });
+      return { ok: false };
+    }
+    var target = Math.min(Math.max(Number(limit) || 25, 1), 5000);
+    var sent = 0, failed = 0, seen = {}, rounds = 0;
+    send('running', { target: target });
 
-    while (!stopped && removed < target) {
-      if (++rounds > 400) { log('Zu viele Durchlaeufe - Stop.'); break; }
+    while (!stopped && sent < target) {
+      if (++rounds > 2000) { send('error', { stage: 'run', message: 'Zu viele Durchlaeufe' }); break; }
       var page = await list(me.secUid, '0');
-      if (!page.items.length) { log('Liste ist leer.'); break; }
+      if (!page.items.length) break;
       var fresh = 0;
-      for (var i = 0; i < page.items.length && !stopped && removed < target; i++) {
+      for (var i = 0; i < page.items.length && !stopped && sent < target; i++) {
         var id = itemId(page.items[i]);
         if (!id || seen[id]) continue;
         seen[id] = true;
         fresh++;
         var r = await unsave(me.secUid, id);
         if (r.ok) {
-          removed++;
-          log('entfernt ' + removed + '/' + target + '  ' + id);
+          sent++;
+          send('progress', { removed: sent, target: target, failed: failed });
         } else {
           failed++;
-          log('abgelehnt ' + id + ' - ' + r.detail);
-          if (failed >= 3) { log('Drei Fehlversuche - Stop.'); stopped = true; break; }
+          send('rejected', { removed: sent, target: target, failed: failed, detail: r.detail });
+          if (failed >= 3) {
+            send('error', {
+              stage: 'unsave',
+              message: 'TikTok lehnt das Entfernen ab',
+              detail: r.detail
+            });
+            stopped = true;
+            break;
+          }
         }
-        await sleep(1400 + Math.random() * 1200);
+        await sleep(1500 + Math.random() * 1500);
       }
-      if (!fresh) { log('Keine neuen Eintraege - fertig.'); break; }
+      if (!fresh) break;
     }
-    log('Fertig: ' + removed + ' entfernt, ' + failed + ' abgelehnt.');
-    return { ok: true, removed: removed, failed: failed, stopped: stopped };
+
+    // TikTok meldet manchmal Erfolg, ohne dass der Save wirklich weg ist.
+    // Nachzaehlen ist die einzige ehrliche Antwort.
+    var after = await countAll(me.secUid);
+    send('done', { sent: sent, failed: failed, after: after, stopped: stopped });
+    return { ok: true, sent: sent, failed: failed, after: after };
   }
 
   function debug() {
+    var me = profile();
     var info = {
       url: location.href,
-      self: whoami(),
-      csrf: !!csrfToken,
-      rehydration: !!document.querySelector('script#__UNIVERSAL_DATA_FOR_REHYDRATION__'),
+      title: document.title,
+      profile: me,
+      profileLink: profileLink() ? (profileLink().getAttribute('href') || '') : null,
+      favoritesTab: !!favoritesTab(),
+      csrf: !!csrfToken(),
+      region: (appContext() || {}).region || '',
+      rehydration: !!scope(),
       cookies: document.cookie.split(';').map(function (c) { return c.split('=')[0].trim(); })
     };
-    log('debug ' + JSON.stringify(info));
+    send('debug', info);
     return info;
   }
 
   globalThis.tiktokUnsaver = {
+    prepare: prepare,
     scan: scan,
     run: run,
-    stop: function () { stopped = true; log('Stop angefordert.'); },
+    stop: function () { stopped = true; send('stopping', {}); },
     debug: debug
   };
-  log('bereit');
+  send('ready', { url: location.href });
 })();
