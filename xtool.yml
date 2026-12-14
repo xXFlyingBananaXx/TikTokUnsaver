@@ -1,5 +1,4 @@
 version: 1
 bundleID: app.unsaver.tiktok
 product: TikTokUnsaver
-iconPath: Resources/AppIcon.png
 infoPath: Info.plist

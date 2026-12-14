@@ -1,0 +1,27 @@
+{
+  "name": "TikTok Saves-Räumer",
+  "identifier": "app.unsaver.source",
+  "subtitle": "Favoriten aufräumen",
+  "description": "Nimmt die Videos aus deinen TikTok-Favoriten zurück. Login über TikToks eigene Seite, danach räumt die App die Saves mit Pausen ab.",
+  "tintColor": "#25F4EE",
+  "apps": [
+    {
+      "name": "Saves-Räumer",
+      "bundleIdentifier": "app.unsaver.tiktok",
+      "developerName": "xXFlyingBananaXx",
+      "subtitle": "TikTok-Favoriten zurücknehmen",
+      "localizedDescription": "Loggt sich in TikTok ein und nimmt deine gespeicherten Videos aus den Favoriten zurück. Nur das Speichern verschwindet, die Videos bleiben. Endgültig, mit Pausen gegen TikToks Drosselung.",
+      "tintColor": "#25F4EE",
+      "category": "utilities",
+      "versions": [
+        {
+          "version": "1.0",
+          "date": "2026-12-14",
+          "downloadURL": "https://github.com/xXFlyingBananaXx/TikTokUnsaver/releases/latest/download/TikTokUnsaver.ipa",
+          "size": 0
+        }
+      ],
+      "minOSVersion": "17.0"
+    }
+  ]
+}
