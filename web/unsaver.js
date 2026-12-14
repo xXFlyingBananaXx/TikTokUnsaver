@@ -12,6 +12,24 @@
   if (globalThis.tiktokUnsaver) return;
 
   var stopped = false;
+  var csrfToken = null;
+
+  // TikTok haengt an eigene /api/-Aufrufe einen CSRF-Header (x-secsdk-csrf-token).
+  // Wir merken ihn uns von den Aufrufen der Seite und schicken ihn mit.
+  (function () {
+    var orig = globalThis.fetch;
+    if (typeof orig !== 'function') return;
+    globalThis.fetch = function (input, init) {
+      try {
+        var src = (init && init.headers) || (input && input.headers) || null;
+        if (src) {
+          var t = new Headers(src).get('x-secsdk-csrf-token');
+          if (t) csrfToken = t;
+        }
+      } catch (e) {}
+      return orig.apply(this, arguments);
+    };
+  })();
 
   function log() {
     var line = Array.prototype.map.call(arguments, function (a) {
@@ -100,10 +118,12 @@
 
   async function unsave(secUid, id) {
     var url = location.origin + '/api/item/collect/?' + params({ action: '0', itemId: id, secUid: secUid });
+    var headers = { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' };
+    if (csrfToken) headers['x-secsdk-csrf-token'] = csrfToken;
     var res = await fetch(url, {
       method: 'POST',
       credentials: 'include',
-      headers: { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' }
+      headers: headers
     });
     var text = await res.text();
     var json = null;
@@ -173,6 +193,7 @@
     var info = {
       url: location.href,
       self: whoami(),
+      csrf: !!csrfToken,
       rehydration: !!document.querySelector('script#__UNIVERSAL_DATA_FOR_REHYDRATION__'),
       cookies: document.cookie.split(';').map(function (c) { return c.split('=')[0].trim(); })
     };
